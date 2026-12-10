@@ -127,7 +127,7 @@ def test_hash_moe_vocab_is_initialized_before_config_conversion(
 
 
 # ---------------------------------------------------------------------------
-# Tests for the Megatron-FSDP v2 pipeline-output dealloc opt-out
+# Tests for the Megatron-FSDP pipeline-output dealloc opt-out
 # ---------------------------------------------------------------------------
 
 
@@ -135,12 +135,12 @@ def test_hash_moe_vocab_is_initialized_before_config_conversion(
     "fsdp_kwargs, expected",
     [
         ({}, True),
-        ({"use_megatron_fsdp": True, "megatron_fsdp_version": 1}, True),
+        ({"use_megatron_fsdp": True, "megatron_fsdp_version": 1}, False),
         ({"use_megatron_fsdp": True, "megatron_fsdp_version": 2}, False),
     ],
 )
-def test_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, expected):
-    """The Python-args path keeps the pseudo-free on except for Megatron-FSDP v2."""
+def test_deallocate_pipeline_outputs_follows_megatron_fsdp(fsdp_kwargs, expected):
+    """The Python-args path keeps the pseudo-free on except for Megatron-FSDP."""
     parser = ArgumentParser()
     add_megatron_arguments(parser)
     args = parser.parse_args([])
@@ -158,11 +158,11 @@ def test_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, expected
     "fsdp_kwargs, expected",
     [
         ({}, True),
-        ({"use_megatron_fsdp": True, "megatron_fsdp_version": 1}, True),
+        ({"use_megatron_fsdp": True, "megatron_fsdp_version": 1}, False),
         ({"use_megatron_fsdp": True, "megatron_fsdp_version": 2}, False),
     ],
 )
-def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, expected):
+def test_yaml_deallocate_pipeline_outputs_follows_megatron_fsdp(fsdp_kwargs, expected):
     """The YAML path reads the FSDP flags from the outer namespace before rebinding."""
     language_model = Namespace(
         **vars(TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4))
