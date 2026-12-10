@@ -30,7 +30,7 @@ dependencies = [
     "numpy",
     "packaging>=24.2",
     # FlexShard data parallelism (megatron/core/distributed/flex_shard).
-    "flex-shard @ git+https://github.com/meta-pytorch/flex_shard.git@582a12655573bceaec16a180df00c8370f21b201",
+    "flex-shard @ git+https://github.com/meta-pytorch/flex_shard.git@799adaa011d2cc998b68d163f08b3956f3c73a61",
 ]
 authors = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]
 maintainers = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]

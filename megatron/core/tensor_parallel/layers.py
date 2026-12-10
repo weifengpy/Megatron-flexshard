@@ -745,9 +745,16 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         handle = None
         tp_group = ctx.tp_group
 
-        # FlexShard attaches main_grad only before backward, so forward may have seen none;
-        # keep the weight's main_grad rather than overwrite it with that.
-        if ctx.gradient_accumulation_fusion and main_grad is not None:
+        # Accumulate into the weight's main_grad as of this backward: FlexShard attaches it only
+        # before backward, and in the syncing backward of a layer called more than once per
+        # forward (the output layer with MTP) replaces the one forward saw once it reduce-scatters
+        # that one. The forward-time main_grad only restores one the weight lost (an offloaded
+        # weight reloaded as a new tensor).
+        if (
+            ctx.gradient_accumulation_fusion
+            and main_grad is not None
+            and not hasattr(weight, "main_grad")
+        ):
             weight.main_grad = main_grad
 
         wgrad_compute = True
