@@ -275,21 +275,23 @@ class ArgumentGroupFactory:
         return field_docstrings
 
 
-def _mfsdp_v2_disables_pipeline_output_dealloc(args) -> bool:
+def _megatron_fsdp_disables_pipeline_output_dealloc(args) -> bool:
     """Whether the pipeline-output pseudo-free must stay disabled for ``args``.
 
-    Megatron-FSDP v2 registers a full-backward hook on every FSDP module, and
-    PyTorch delivers ``grad_output`` to that hook by wrapping the module output
-    in ``BackwardHookFunction``, whose forward returns its inputs. The pipeline
-    stage output therefore becomes an autograd view of the module's own output,
-    and ``deallocate_output_tensor()`` must not pseudo-free it: the base tensor
+    Both Megatron-FSDP versions hook the pipeline stage's output for the backward
+    pass, which turns it into an autograd view of the module's own output:
+
+    - v1 registers a pre-backward hook on the root module through a forward hook
+      that returns ``output.view_as(output)``.
+    - v2 registers a full-backward hook on every FSDP module, and PyTorch delivers
+      ``grad_output`` to that hook by wrapping the module output in
+      ``BackwardHookFunction``, whose forward returns its inputs.
+
+    ``deallocate_output_tensor()`` must not pseudo-free such a view: the base tensor
     owns the storage and keeps it alive, so the swap would reclaim no memory.
-    Disable the optimization for this configuration instead of aborting on the
-    view guard.
+    Disable the optimization for Megatron-FSDP instead of aborting on the view guard.
     """
-    return bool(
-        getattr(args, 'use_megatron_fsdp', False) and getattr(args, 'megatron_fsdp_version', 1) == 2
-    )
+    return bool(getattr(args, 'use_megatron_fsdp', False))
 
 
 def _wide_residual_config_from_args(args: Namespace) -> WideResidualConfig | None:
@@ -353,7 +355,7 @@ def core_transformer_config_from_args(args, config_class=None):
         if hasattr(args, f.name):
             kw_args[f.name] = getattr(args, f.name)
     kw_args['persist_layer_norm'] = not args.no_persist_layer_norm
-    kw_args['deallocate_pipeline_outputs'] = not _mfsdp_v2_disables_pipeline_output_dealloc(args)
+    kw_args['deallocate_pipeline_outputs'] = not _megatron_fsdp_disables_pipeline_output_dealloc(args)
     kw_args['pipeline_dtype'] = args.params_dtype
     kw_args['batch_p2p_comm'] = not args.overlap_p2p_comm
     kw_args['num_moe_experts'] = args.num_experts

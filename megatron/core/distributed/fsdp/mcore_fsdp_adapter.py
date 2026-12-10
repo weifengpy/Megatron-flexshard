@@ -20,13 +20,6 @@ from typing import Dict, List, NamedTuple, Optional, Tuple, Type
 
 __all__ = ["FullyShardedDataParallel"]
 
-try:
-    import einops
-
-    HAVE_EINOPS = True
-except ImportError:
-    HAVE_EINOPS = False
-
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -426,7 +419,6 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 hybrid_fsdp_expt_group = parallel_state.get_expert_data_parallel_group(
                     partial_expert_data_parallel=False
                 )
-                ep_group = parallel_state.get_expert_model_parallel_group()
             else:
                 dp_cp_group = parallel_state.get_data_parallel_group(
                     with_context_parallel=True, partial_data_parallel=False
@@ -434,7 +426,6 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 outer_fsdp_group = None
                 hybrid_fsdp_group = None
                 expt_dp_group = parallel_state.get_expert_data_parallel_group()
-                ep_group = parallel_state.get_expert_model_parallel_group()
         else:
             tp_group = getattr(pg_collection, 'tp', None)
             expt_tp_group = getattr(pg_collection, 'expt_tp', None)
@@ -445,13 +436,11 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 # This has not been tested yet.
                 expt_dp_group = getattr(pg_collection, 'intra_expt_dp', None)
                 hybrid_fsdp_expt_group = getattr(pg_collection, 'expt_dp', None)
-                ep_group = getattr(pg_collection, 'ep', None)
             else:
                 dp_cp_group = pg_collection.dp_cp
                 outer_fsdp_group = None
                 hybrid_fsdp_group = None
                 expt_dp_group = getattr(pg_collection, 'expt_dp', None)
-                ep_group = getattr(pg_collection, 'ep', None)
 
         if tp_group is None:
             single_rank_group = dist.new_group(ranks=[dist.get_rank()])
@@ -469,9 +458,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
 
         if enable_hsdp:
             if self.num_moe_experts is not None:
-                expt_mesh = _get_hsdp_tp_mesh(
-                    outer_fsdp_group, expt_dp_group, expt_tp_group, ep_size=ep_group.size()
-                )
+                expt_mesh = _get_mesh_from_groups([outer_fsdp_group, expt_dp_group, expt_tp_group])
                 expt_device_mesh = DeviceMesh.from_group(
                     [outer_fsdp_group, expt_dp_group, expt_tp_group],
                     device_type="cuda",
@@ -480,7 +467,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 )
             else:
                 expt_device_mesh = None
-            mesh = _get_hsdp_tp_mesh(outer_fsdp_group, dp_cp_group, tp_group)
+            mesh = _get_mesh_from_groups([outer_fsdp_group, dp_cp_group, tp_group])
             dist_index = FSDPDistributedIndex(
                 hsdp_outer_dp_shard=self.ddp_config.outer_dp_sharding_strategy != "no_shard",
                 device_mesh=DeviceMesh.from_group(
@@ -500,7 +487,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             )
         else:
             if self.num_moe_experts is not None:
-                expt_mesh = _get_dp_tp_mesh(expt_dp_group, expt_tp_group, ep_size=ep_group.size())
+                expt_mesh = _get_mesh_from_groups([expt_dp_group, expt_tp_group])
                 expt_device_mesh = DeviceMesh.from_group(
                     [expt_dp_group, expt_tp_group],
                     device_type="cuda",
@@ -510,7 +497,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             else:
                 expt_device_mesh = None
 
-            mesh = _get_dp_tp_mesh(dp_cp_group, tp_group)
+            mesh = _get_mesh_from_groups([dp_cp_group, tp_group])
             dist_index = FSDPDistributedIndex(
                 device_mesh=DeviceMesh.from_group(
                     [dp_cp_group, tp_group],
@@ -992,160 +979,39 @@ def _build_hybrid_dp_mesh(outer_group, inner_group, device_type):
             "MFSDP v2 hybrid sharding requires inter- and intra-instance process groups."
         )
 
-    rank = dist.get_rank()
-    inner_ranks = dist.get_process_group_ranks(inner_group)
-    outer_ranks = dist.get_process_group_ranks(outer_group)
-    outer_offsets = torch.tensor(outer_ranks) - rank
-    inner_offsets = torch.tensor(inner_ranks) - rank
-    layout = rank + outer_offsets[:, None] + inner_offsets[None, :]
-
-    # Sort the mesh ranks into outer-to-inner order, then check that this rank's
-    # row and column match its inner and outer process groups, respectively.
-    expected_layout = layout.flatten().sort().values.reshape(layout.shape)
-    expected_inner = expected_layout[outer_group.rank()].tolist()
-    expected_outer = expected_layout[:, inner_group.rank()].tolist()
-    if inner_ranks != expected_inner:
-        raise ValueError(
-            f"MFSDP v2 hybrid mesh row {expected_inner} does not match the intra "
-            f"data-parallel group {inner_ranks}."
-        )
-    if outer_ranks != expected_outer:
-        raise ValueError(
-            f"MFSDP v2 hybrid mesh column {expected_outer} does not match the inter "
-            f"distributed-optimizer group {outer_ranks}."
-        )
-
     return DeviceMesh.from_group(
         [outer_group, inner_group],
         device_type=device_type,
-        mesh=layout,
+        mesh=_get_mesh_from_groups([outer_group, inner_group]),
         mesh_dim_names=("dp_outer", "dp_shard"),
     )
 
 
-def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):
-    assert HAVE_EINOPS, "einops is not installed. Please install it with `pip install einops`."
-    world_size = dist.get_world_size()
+def _get_mesh_from_groups(groups: List[dist.ProcessGroup]) -> torch.Tensor:
+    """Return this rank's device mesh over ``groups``, outermost dimension first.
 
-    mesh = einops.rearrange(
-        torch.arange(world_size),
-        "(outer_fsdp_dp fsdp ep tp) -> ep outer_fsdp_dp fsdp tp",
-        outer_fsdp_dp=outer_fsdp_dp_group.size(),
-        tp=tp_group.size(),
-        ep=ep_size,
-    )
-
-    mesh_fsdp_ranks = einops.rearrange(
-        mesh,
-        'ep outer_fsdp_dp fsdp tp -> (outer_fsdp_dp ep tp) fsdp',
-        tp=tp_group.size(),
-        fsdp=dp_cp_group.size(),
-        ep=ep_size,
-    )
-    fsdp_group_ranks = dist.get_process_group_ranks(dp_cp_group)
-    assert _check_mesh_ranks_and_group_ranks_are_consistent(mesh_fsdp_ranks, fsdp_group_ranks), (
-        f"[Megatron-FSDP] FSDP ranks in the mesh {mesh_fsdp_ranks} "
-        f"do not match the ranks in the FSDP group {fsdp_group_ranks}."
-    )
-
-    mesh_tp_ranks = einops.rearrange(
-        mesh,
-        'ep outer_fsdp_dp fsdp tp -> (outer_fsdp_dp fsdp ep) tp',
-        tp=tp_group.size(),
-        fsdp=dp_cp_group.size(),
-    )
-    tp_group_ranks = dist.get_process_group_ranks(tp_group)
-    assert _check_mesh_ranks_and_group_ranks_are_consistent(mesh_tp_ranks, tp_group_ranks), (
-        f"[Megatron-FSDP] Tensor Parallel ranks in the mesh {mesh_tp_ranks} "
-        f"do not match the ranks in the TP group {tp_group_ranks}."
-    )
-
-    mesh_outer_fsdp_dp_ranks = einops.rearrange(
-        mesh,
-        'ep outer_fsdp_dp fsdp tp -> (fsdp ep tp) outer_fsdp_dp',
-        tp=tp_group.size(),
-        fsdp=dp_cp_group.size(),
-        ep=ep_size,
-    )
-    outer_fsdp_dp_group_ranks = dist.get_process_group_ranks(outer_fsdp_dp_group)
-    assert _check_mesh_ranks_and_group_ranks_are_consistent(
-        mesh_outer_fsdp_dp_ranks, outer_fsdp_dp_group_ranks
-    ), (
-        f"[Megatron-FSDP] Outer FSDP Data Parallel ranks in the mesh {mesh_outer_fsdp_dp_ranks} "
-        f"do not match the ranks in the Outer FSDP DP group {outer_fsdp_dp_group_ranks}."
-    )
-
-    # Exclude the expert parallel dimension
+    Each group lists this rank's peers along one mesh dimension, so every mesh entry is this
+    rank plus one offset per dimension. Deriving the mesh from the groups instead of from
+    ``torch.arange(world_size)`` keeps the parallel dimensions outside the mesh (pipeline,
+    expert) out of it, whatever their place in the rank order.
+    """
     rank = dist.get_rank()
-    dp_tp_meshes = [per_ep_mesh for per_ep_mesh in mesh if rank in per_ep_mesh.reshape(-1).tolist()]
-    assert (
-        len(dp_tp_meshes) == 1
-    ), f"[Megatron-FSDP] Current rank {rank} is not unique in the mesh ranks {mesh.tolist()}."
-    assert (
-        len(dp_tp_meshes[0].reshape(-1).tolist())
-        == outer_fsdp_dp_group.size() * dp_cp_group.size() * tp_group.size()
-    ), (
-        f"[Megatron-FSDP] DP-TP mesh size {len(dp_tp_meshes[0].reshape(-1).tolist())} "
-        f"does not match the expected size"
-        f"{outer_fsdp_dp_group.size() * dp_cp_group.size() * tp_group.size()}."
-    )
-    return dp_tp_meshes[0]
+    group_ranks = [dist.get_process_group_ranks(group) for group in groups]
+    mesh = torch.tensor(rank)
+    for dim, ranks in enumerate(group_ranks):
+        shape = [1] * len(groups)
+        shape[dim] = -1
+        mesh = mesh + (torch.tensor(ranks) - rank).view(shape)
 
-
-def _get_dp_tp_mesh(dp_cp_group, tp_group, ep_size=1):
-    assert HAVE_EINOPS, "einops is not installed. Please install it with `pip install einops`."
-    world_size = dist.get_world_size()
-
-    tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
-    # TODO: Supports configurable (dp, cp, ep, tp) order.
-    mesh = einops.rearrange(
-        torch.arange(world_size),
-        "(dp_cp ep tp) -> ep dp_cp tp",
-        dp_cp=dp_cp_group.size(),
-        tp=tp_size,
-        ep=ep_size,
-    )
-
-    mesh_dp_ranks = einops.rearrange(mesh, 'ep dp_cp tp -> (ep tp) dp_cp', dp_cp=dp_cp_group.size())
-    dp_cp_group_ranks = dist.get_process_group_ranks(dp_cp_group)
-    assert _check_mesh_ranks_and_group_ranks_are_consistent(mesh_dp_ranks, dp_cp_group_ranks), (
-        f"[Megatron-FSDP] Data Parallel ranks in the mesh {mesh_dp_ranks} "
-        f"do not match the ranks in the DP group {dp_cp_group_ranks}."
-    )
-
-    mesh_tp_ranks = einops.rearrange(mesh, 'ep dp_cp tp -> (dp_cp ep) tp', tp=tp_size)
-    tp_group_ranks = dist.get_process_group_ranks(tp_group)
-    assert _check_mesh_ranks_and_group_ranks_are_consistent(mesh_tp_ranks, tp_group_ranks), (
-        f"[Megatron-FSDP] Tensor Parallel ranks in the mesh {mesh_tp_ranks} "
-        f"do not match the ranks in the TP group {tp_group_ranks}."
-    )
-
-    # Exclude the expert parallel dimension
-    rank = dist.get_rank()
-    dp_tp_meshes = [per_ep_mesh for per_ep_mesh in mesh if rank in per_ep_mesh.reshape(-1).tolist()]
-    assert (
-        len(dp_tp_meshes) == 1
-    ), f"[Megatron-FSDP] Current rank {rank} is not unique in the mesh ranks {mesh.tolist()}."
-    assert len(dp_tp_meshes[0].reshape(-1).tolist()) == dp_cp_group.size() * tp_group.size(), (
-        f"[Megatron-FSDP] DP-TP mesh size {len(dp_tp_meshes[0].reshape(-1).tolist())} "
-        f"does not match expected size {dp_cp_group.size() * tp_group.size()}."
-    )
-
-    return dp_tp_meshes[0]
-
-
-def _check_mesh_ranks_and_group_ranks_are_consistent(mesh_ranks, group_ranks):
-    current_rank = dist.get_rank()
-    current_ranks = list(filter(lambda ranks: current_rank in ranks, mesh_ranks.tolist()))
-    assert len(current_ranks) == 1, (
-        f"[Megatron-FSDP] Current rank {current_rank} is not unique in "
-        f"the mesh ranks {mesh_ranks.tolist()}."
-    )
-    assert sorted(current_ranks[0]) == sorted(group_ranks), (
-        f"[Megatron-FSDP] Current rank {current_rank} in the mesh ranks "
-        f"{mesh_ranks.tolist()} does not match the group ranks {group_ranks}."
-    )
-    return sorted(current_ranks[0]) == sorted(group_ranks)
+    # Megatron's rank generator lays these groups out so that the ranks increase along every
+    # mesh dimension, the outermost slowest; both FSDP adapters required that layout before.
+    flat_mesh = mesh.flatten()
+    if not torch.all(flat_mesh[1:] > flat_mesh[:-1]):
+        raise ValueError(
+            f"[Megatron-FSDP] Process groups {group_ranks} give the mesh {mesh.tolist()}, whose "
+            "ranks do not increase along every dimension with the outermost slowest."
+        )
+    return mesh
 
 
 def _get_rng_state_dict():
