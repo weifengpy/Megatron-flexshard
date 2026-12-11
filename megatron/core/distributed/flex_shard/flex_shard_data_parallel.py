@@ -344,6 +344,12 @@ class FlexShardDataParallel(_BaseDataParallel):
                     param.grad_dtype = torch.float32
         flex_shard(self.module, buckets=self.buckets)
         self.module.set_reshard_after_backward(ddp_config.reshard_after_backward)
+        if config.cuda_graph_impl == "none":
+            # Take the sharded gradients from the compute stream's allocator pool, as Megatron's
+            # in-place reduce-scatter into its gradient buffer does, rather than leave the reduce
+            # stream holding that memory cached for itself. Eager gradients that outlive a later
+            # CUDA graph capture would fragment the memory outside the graph's pool instead.
+            self.module.set_reduce_buffers_in_current_stream(True)
         if config.overlap_moe_expert_parallel_comm:
             # The EP overlap schedule runs each layer's backward as several backward calls, so
             # backwards finish nothing; start_grad_sync finalizes after the step's last one.
