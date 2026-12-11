@@ -30,8 +30,8 @@ dependencies = [
     "numpy",
     "packaging>=24.2",
     # FlexShard data parallelism (megatron/core/distributed/flex_shard): main f4d0fdb with
-    # flex_shard#129, #130, #132 and #133, on the fork's bench/memgap-20261210 branch.
-    "flex-shard @ git+https://github.com/weifengpy/flex_shard.git@d5f9cfb6d6d4681e8a50127f90979f2aa22fdb0f",
+    # flex_shard#129, #130, #132, #133 and #134, on the fork's bench/memgap-20261210 branch.
+    "flex-shard @ git+https://github.com/weifengpy/flex_shard.git@290968792c03a608272c6c93707c95b9c4b22cbc",
 ]
 authors = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]
 maintainers = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]
