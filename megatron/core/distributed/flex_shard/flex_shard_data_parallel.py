@@ -61,9 +61,10 @@ class FlexShardDataParallel(_BaseDataParallel):
     With gradient accumulation fusion, TransformerEngine's and Megatron's linear layers add
     weight gradients straight into ``param.main_grad`` and give autograd none. For buckets
     with such layers, FlexShard's pre-backward hook allocates the gathered parameters'
-    gradients and aliases them as ``main_grad``, and its post-reduce hook drops the aliases
-    once the reduce-scatter has taken the gradients. The fused GEMMs thus accumulate into the
-    gradients FlexShard reduce-scatters, across microbatches with no_sync. Activation recompute
+    gradients and aliases them as ``main_grad`` (with no_sync, from buffers allocated before the
+    step's first forward), and its post-reduce hook drops the aliases once the reduce-scatter
+    has taken the gradients. The fused GEMMs thus accumulate into the gradients FlexShard
+    reduce-scatters, across microbatches with no_sync. Activation recompute
     runs a layer's forward again inside backward, after an original forward without gradients
     that left FlexShard no pre-backward hook for its bucket; flex_shard then runs the bucket's
     pre-backward hook when it unshards the bucket for the recomputed forward.
@@ -350,6 +351,11 @@ class FlexShardDataParallel(_BaseDataParallel):
             self.module.set_manual_backward_finalization(True)
         # The reduce-scatters start_grad_sync issued, for finish_grad_sync to wait on.
         self._grad_sync_handle = None
+        # With no_sync: the size of each main-gradient buffer, by its first parameter's FQN,
+        # and the ones _allocate_step_main_grads allocated for this step.
+        self._main_grad_buffer_sizes: Dict[str, Tuple[int, torch.dtype]] = {}
+        self._step_main_grad_buffers: Dict[str, torch.Tensor] = {}
+        self._main_grads_due = False
 
         for name, param in self.module.named_parameters():
             for attr_name, attr_value in custom_attrs.get(name, {}).items():
@@ -436,27 +442,68 @@ class FlexShardDataParallel(_BaseDataParallel):
         gradients in. Without gradient sync, FlexShard keeps them for the next microbatch.
         """
         buffers: Dict[int, torch.Tensor] = {}
-        for _, param in named_params:
+        for fqn, param in named_params:
             if not param.requires_grad:
                 continue
             if param.grad is None:
                 dtype = torch.float32 if self.ddp_config.grad_reduce_in_fp32 else param.dtype
                 if type(param.data) is not torch.Tensor:
                     # A tensor subclass (a gathered FP8 weight) has no plain buffer to mirror.
-                    param.grad = torch.zeros(param.shape, dtype=dtype, device=param.device)
+                    param.grad = self._main_grad_buffer(
+                        fqn, param.numel(), dtype, param.device
+                    ).view(param.shape)
                 else:
                     storage = param.untyped_storage()
                     buffer = buffers.get(storage._cdata)
                     if buffer is None:
-                        buffer = torch.zeros(
-                            storage.nbytes() // param.element_size(),
-                            dtype=dtype,
-                            device=param.device,
+                        buffer = self._main_grad_buffer(
+                            fqn, storage.nbytes() // param.element_size(), dtype, param.device
                         )
                         buffers[storage._cdata] = buffer
                     offset = param.storage_offset()
                     param.grad = buffer[offset : offset + param.numel()].view(param.shape)
             param.main_grad = param.grad
+
+    def _main_grad_buffer(
+        self, fqn: str, numel: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """A zeroed main-gradient buffer for the parameters from ``fqn`` on: the one
+        _allocate_step_main_grads allocated for this step, else a new one."""
+        buffer = self._step_main_grad_buffers.pop(fqn, None)
+        if buffer is None or buffer.numel() != numel or buffer.dtype != dtype:
+            buffer = torch.zeros(numel, dtype=dtype, device=device)
+        if self.ddp_config.no_sync:
+            self._main_grad_buffer_sizes[fqn] = (numel, dtype)
+        return buffer
+
+    def zero_grad_buffer(self):
+        """Megatron calls this at the start of each step, before optimizer.zero_grad(): the
+        step's first forward allocates its main gradients (_allocate_step_main_grads)."""
+        self._step_main_grad_buffers = {}
+        self._main_grads_due = bool(self._main_grad_buffer_sizes)
+
+    def forward(self, *inputs, **kwargs):
+        if self._main_grads_due:
+            self._main_grads_due = False
+            self._allocate_step_main_grads()
+        return self.module(*inputs, **kwargs)
+
+    def _allocate_step_main_grads(self) -> None:
+        """With no_sync, allocate the step's main gradients before its first forward, at the
+        sizes the previous step's backward gave them.
+
+        They live from the step's first backward to its last reduce-scatter, through every
+        microbatch. Allocated in the first backward, they would land among its activations,
+        and the holes those and the optimizer state, created after the first step, leave make
+        the caching allocator reserve more than the step uses; Megatron DDP's gradient buffers,
+        allocated once, leave none. By the first forward, optimizer.zero_grad() has dropped the
+        last step's local-shard gradients, so the two never coexist. FlexShard still frees the
+        main gradients at the reduce-scatter, so the optimizer step runs without them."""
+        device = torch.cuda.current_device()
+        self._step_main_grad_buffers = {
+            fqn: torch.zeros(numel, dtype=dtype, device=device)
+            for fqn, (numel, dtype) in self._main_grad_buffer_sizes.items()
+        }
 
     def unshard(self) -> None:
         """Gather every bucket for a schedule that calls the layers' sub-modules directly (the
@@ -538,7 +585,7 @@ class FlexShardDataParallel(_BaseDataParallel):
             if all(fqn in fp8_fqns for fqn in fqns):
                 return {fqn: (fp8,) for fqn in fqns}
             mixed = MixedBucketPlacement({})
-            fp8 = mixed.fp8_bucketed_block_shard(fp8)
+            fp8 = mixed.blockwise_quant_bucketed_block_shard(fp8)
             return {fqn: (fp8,) if fqn in fp8_fqns else (mixed.shard0,) for fqn in fqns}
 
         return placement_fn

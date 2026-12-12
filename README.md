@@ -38,8 +38,8 @@ The DeepSeek-V3 model's Phase A setup, matched work included, with `--optimizer 
 
 ### Requirements
 
-- PyTorch with CUDA and NCCL. Tested with a PyTorch 2.15 dev build on CUDA 13; flex_shard declares `torch>=2.14,<2.15`, but its tests pass on 2.15.
-- flex_shard at or after the `pyproject.toml` pin (`main` at `582a126`, [#47](https://github.com/meta-pytorch/flex_shard/pull/47)). Installing it with dependencies pulls its `torch<2.15` pin. With a checkout, `pip install --no-deps -e <flex_shard>` or `PYTHONPATH=<flex_shard>/src` also work; then install `torchao` separately.
+- PyTorch with CUDA and NCCL, 2.16 or newer as flex_shard declares (`torch>=2.16.0.dev0`). The results below used a PyTorch 2.15 dev build on CUDA 13 with the earlier `582a126` pin.
+- flex_shard at the `pyproject.toml` pin: `main` at `f4d0fdb` ([#128](https://github.com/meta-pytorch/flex_shard/pull/128)) plus [#129](https://github.com/meta-pytorch/flex_shard/pull/129), which lets `te_fp8.py`'s placement subclass join mixed buckets; the pin moves to `main` once #129 lands. With a checkout, `pip install --no-deps -e <flex_shard>` or `PYTHONPATH=<flex_shard>/src` also work; then install `torchao` separately.
 - Gradient accumulation fusion (Megatron's default) needs APEX's `fused_weight_gradient_mlp_cuda` for Megatron's own linear layers, including the GPT output layer under the TransformerEngine spec, with or without FlexShard.
 - On Hopper, TransformerEngine's grouped-tensor GEMM (`--moe-use-grouped-tensor`, which single grouped MoE weights need) needs cuBLAS 13.4+ (13.6+ with blockwise FP8), both when TransformerEngine is built and at run time. Otherwise per-expert weights silently fall back to split GEMMs, and single grouped weights raise an error. The grouped-tensor runs here used TransformerEngine 2.21.0.dev0 built against the `nvidia-cublas` 13.8 wheel and loaded through `LD_PRELOAD`, since PyTorch's and TransformerEngine's RPATHs take precedence over `LD_LIBRARY_PATH`.
 
