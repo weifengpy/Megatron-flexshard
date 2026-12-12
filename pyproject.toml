@@ -29,8 +29,10 @@ dependencies = [
     "torch>=2.6.0",
     "numpy",
     "packaging>=24.2",
-    # FlexShard data parallelism (megatron/core/distributed/flex_shard).
-    "flex-shard @ git+https://github.com/meta-pytorch/flex_shard.git@799adaa011d2cc998b68d163f08b3956f3c73a61",
+    # FlexShard data parallelism (megatron/core/distributed/flex_shard): main 1ecf352 with
+    # flex_shard#129, #130, #132, #133, #134, #137 and #138, on the fork's bench/memgap-20261211
+    # branch.
+    "flex-shard @ git+https://github.com/weifengpy/flex_shard.git@6f8cb2d6489b43d15d9b337976c97b0a4358c9ec",
 ]
 authors = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]
 maintainers = [{ name = "NVIDIA", email = "nemo-toolkit@nvidia.com" }]
