@@ -274,20 +274,19 @@ class FlexShardDataParallel(_BaseDataParallel):
             for i, fqns in enumerate(bucket_fqns)
         ]
         meshes = [self.expert_device_mesh if expert else self.device_mesh for expert in is_expert]
-        # Muon's buckets keep whole matrices on their owners, and te_grouped.py views a single
-        # grouped weight's local rows as a GroupedTensor, so with either, no bucket uses
+        # Muon's buckets keep whole matrices on their owners; the other buckets (the embedding,
+        # norms, the output layer) use BucketedBlockShard with Muon too, so the vocabulary-sized
+        # ones reduce-scatter their main_grad buffers in place. te_grouped.py views a single
+        # grouped weight's local rows as a GroupedTensor, so with one, no bucket uses
         # BucketedBlockShard. A bucket holding a weight tied across pipeline stages
         # (shared_embedding) keeps Shard(0): finalize_model_grads all-reduces the two copies'
         # local shards, which line up only if both stages cut the weight alike, and
         # BucketedBlockShard's cuts depend on the rest of each bucket.
-        bucketed_block_shard = (
-            ddp_config.placement == "bucketed-block"
-            and not ddp_config.own_matrices
-            and num_grouped == 0
-        )
+        bucketed_block_shard = ddp_config.placement == "bucketed-block" and num_grouped == 0
         bucketed_block = [
             bucketed_block_shard
             and not has_fp8[i]
+            and not owned[i]
             and not any(getattr(params[fqn], "shared_embedding", False) for fqn in fqns)
             for i, fqns in enumerate(bucket_fqns)
         ]
