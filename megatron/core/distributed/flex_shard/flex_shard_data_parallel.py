@@ -116,13 +116,15 @@ class FlexShardDataParallel(_BaseDataParallel):
     shares that collective (te_fp8.py).
 
     With Muon (``ddp_config.own_matrices``), each bucket holding a Muon matrix stores every
-    parameter whole on one rank (flex_shard's BucketedOwned). Owners balance each rank's total
-    owned size, which its static memory follows, over all such buckets on a mesh
-    (_balanced_owners); balancing each bucket on its own would put a layer's largest matrix on the
-    same rank in every layer. The reduce-scatter delivers each matrix's whole gradient to its
-    owner, where Megatron's Muon orthogonalizes it with no optimizer communication; other ranks
-    hold empty (0, n) shards of it, which the optimizer steps as no-ops. The next forward's
-    all-gather carries the updated matrices, so there is no all-gather after the step.
+    parameter whole on one rank (flex_shard's BucketedOwned). Owners balance each rank's total owned
+    size, which its static memory follows, over all such buckets on a mesh (_balanced_owners);
+    balancing each bucket on its own would put a layer's largest matrix on the same rank in every
+    layer. Each model chunk balances its own buckets and starts its ties at a different rank, so the
+    chunks' largest matrices also go to different ranks. The reduce-scatter delivers each matrix's
+    whole gradient to its owner, where Megatron's Muon orthogonalizes it with no optimizer
+    communication; other ranks hold empty (0, n) shards of it, which the optimizer steps as no-ops.
+    The next forward's all-gather carries the updated matrices, so there is no all-gather after the
+    step.
 
     With TransformerEngine's single grouped MoE weights (--moe-single-grouped-weight), each
     grouped linear's ``GroupedTensor`` weight, which bans slicing, becomes a plain
@@ -532,6 +534,14 @@ class FlexShardDataParallel(_BaseDataParallel):
     ) -> Dict[str, int]:
         """The owner rank of every parameter in the owned buckets, balanced over the owned
         buckets on each mesh."""
+        # Each model chunk (virtual pipeline stage) picks its owners on its own, so ties go to a
+        # different rank in each chunk; otherwise every chunk's largest matrices land on the
+        # same ranks.
+        vp_size = self.config.virtual_pipeline_model_parallel_size or 1
+        vp_stage = next(
+            (m.vp_stage for m in self.module.modules() if getattr(m, "vp_stage", None) is not None),
+            0,
+        )
         owners: Dict[str, int] = {}
         for expert, mesh in ((False, self.device_mesh), (True, self.expert_device_mesh)):
             buckets = [
@@ -540,7 +550,8 @@ class FlexShardDataParallel(_BaseDataParallel):
                 if own and exp == expert
             ]
             if buckets:
-                owners.update(_balanced_owners(buckets, mesh.size()))
+                first_rank = vp_stage * mesh.size() // vp_size
+                owners.update(_balanced_owners(buckets, mesh.size(), first_rank))
         return owners
 
     def _fp8_placement_fn(self, fp8_fqns: Set[str]):
@@ -783,7 +794,9 @@ def _is_muon_matrix(param: torch.nn.Parameter) -> bool:
     )
 
 
-def _balanced_owners(buckets: List[List[Tuple[str, int]]], num_ranks: int) -> Dict[str, int]:
+def _balanced_owners(
+    buckets: List[List[Tuple[str, int]]], num_ranks: int, first_rank: int = 0
+) -> Dict[str, int]:
     """Owner ranks for parameters stored whole on one rank, given ``(fqn, numel)`` buckets.
 
     Balances each rank's total owned size, which its local shards, fp32 main copies, gradients and
@@ -793,7 +806,8 @@ def _balanced_owners(buckets: List[List[Tuple[str, int]]], num_ranks: int) -> Di
     the bucket alone gives (largest first onto the least loaded rank, as flex_shard's
     make_bucketed_owned_full_param_placement_fn does), and the padding never grows. torchtitan's
     DistMuon (_balance_loads_across_partitions) balances each bucket first instead, and uses the
-    running totals only to break ties. Every rank computes the same owners.
+    running totals only to break ties. Remaining ties go to the rank nearest ``first_rank`` in
+    rank order (wrapping around). Every rank computes the same owners.
     """
     caps = []
     for bucket in buckets:
@@ -810,11 +824,14 @@ def _balanced_owners(buckets: List[List[Tuple[str, int]]], num_ranks: int) -> Di
         numel, share = -neg_numel, shares[index]
         fits = [rank for rank in range(num_ranks) if share[rank] + numel <= caps[index]]
         rank = (
-            min(fits, key=lambda rank: (totals[rank], rank))
+            min(fits, key=lambda rank: (totals[rank], (rank - first_rank) % num_ranks))
             if fits
             # Packing differently from the per-bucket balance can leave no rank room under the
             # cap; the least filled rank then keeps the padding closest to it.
-            else min(range(num_ranks), key=lambda rank: (share[rank], totals[rank], rank))
+            else min(
+                range(num_ranks),
+                key=lambda rank: (share[rank], totals[rank], (rank - first_rank) % num_ranks),
+            )
         )
         owners[fqn] = rank
         share[rank] += numel
