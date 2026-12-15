@@ -538,7 +538,7 @@ class FlexShardDataParallel(_BaseDataParallel):
             if all(fqn in fp8_fqns for fqn in fqns):
                 return {fqn: (fp8,) for fqn in fqns}
             mixed = MixedBucketPlacement({})
-            fp8 = mixed.fp8_bucketed_block_shard(fp8)
+            fp8 = mixed.blockwise_quant_bucketed_block_shard(fp8)
             return {fqn: (fp8,) if fqn in fp8_fqns else (mixed.shard0,) for fqn in fqns}
 
         return placement_fn
