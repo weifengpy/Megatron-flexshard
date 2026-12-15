@@ -42,8 +42,8 @@ class FlexShardDataParallelConfig(DistributedDataParallelConfig):
     distributed optimizer's buffers: the unsharded parameters view one bucket buffer, unshards
     after the first gather straight into it, and buckets of fused weight gradients
     reduce-scatter the buffer their main_grad views, so neither copies. "shard0" cuts every
-    parameter by rows (Shard(0)). With own_matrices or single grouped MoE weights, buckets use
-    "shard0" instead, as does a bucket holding a weight tied across pipeline stages.
+    parameter by rows (Shard(0)). With single grouped MoE weights, buckets use "shard0" instead,
+    as does a bucket holding a weight tied across pipeline stages.
     """
 
     def __post_init__(self):
